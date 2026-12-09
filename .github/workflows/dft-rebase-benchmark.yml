@@ -1,0 +1,181 @@
+name: DFT rebase benchmark
+
+on:
+  push:
+    branches: [ci/dft-prime-rebase-benchmark]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  benchmark:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Fetch pinned baseline
+        run: |
+          git fetch --depth=1 origin 6b7541b6a3ad48bdb0620fe25978ba0ef3b4e565
+          git worktree add --detach "$RUNNER_TEMP/baseline" FETCH_HEAD
+          git rev-parse HEAD
+          git -C "$RUNNER_TEMP/baseline" rev-parse HEAD
+          lscpu
+      - name: Build baseline and patched core
+        shell: bash
+        run: |
+          set -euo pipefail
+          for variant in baseline patched; do
+            src="$GITHUB_WORKSPACE"
+            if [[ "$variant" == baseline ]]; then src="$RUNNER_TEMP/baseline"; fi
+            cmake -S "$src" -B "$RUNNER_TEMP/build-$variant" -G Ninja \
+              -DCMAKE_BUILD_TYPE=Release -DBUILD_LIST=core,features,imgproc,ts \
+              -DBUILD_TESTS=ON -DBUILD_PERF_TESTS=OFF -DWITH_IPP=OFF -DWITH_OPENCL=OFF \
+              -DBUILD_EXAMPLES=OFF -DBUILD_opencv_apps=OFF -DBUILD_opencv_python3=OFF -DBUILD_JAVA=OFF
+            cmake --build "$RUNNER_TEMP/build-$variant" --target opencv_core --parallel 2
+          done
+      - name: Compile identical public-API benchmark
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/bench"
+          cd "$RUNNER_TEMP/bench"
+          cat > CMakeLists.txt <<'EOF'
+          cmake_minimum_required(VERSION 3.16)
+          project(dft_benchmark LANGUAGES CXX)
+          set(CMAKE_CXX_STANDARD 17)
+          find_package(OpenCV REQUIRED COMPONENTS core CONFIG)
+          add_executable(dft_benchmark bench.cpp)
+          target_link_libraries(dft_benchmark PRIVATE ${OpenCV_LIBS})
+          EOF
+          cat > bench.cpp <<'EOF'
+          #include <opencv2/core.hpp>
+          #include <chrono>
+          #include <iostream>
+          #include <iomanip>
+          #include <string>
+          #include <sys/resource.h>
+          #include <cstdlib>
+          int main(int argc, char** argv)
+          {
+              if (argc != 4) return 2;
+              const bool cosine = std::string(argv[1]) == "dct";
+              const int n = std::stoi(argv[2]);
+              const int depth = std::stoi(argv[3]) == 32 ? CV_32F : CV_64F;
+              cv::setNumThreads(1);
+              cv::ipp::setUseIPP(false);
+              cv::setUseOptimized(true);
+              cv::Mat src(1, n, CV_MAKETYPE(depth, cosine ? 1 : 2));
+              cv::RNG rng(123456);
+              rng.fill(src, cv::RNG::UNIFORM, -1., 1.);
+              auto call = [&]() {
+                  cv::Mat dst;
+                  if (cosine) cv::dct(src, dst);
+                  else cv::dft(src, dst);
+              };
+              for (int i = 0; i < 3; ++i) call();
+              using clock = std::chrono::steady_clock;
+              auto measure = [&](int count) {
+                  const auto start = clock::now();
+                  for (int i = 0; i < count; ++i) call();
+                  return std::chrono::duration<double>(clock::now()-start).count();
+              };
+              int count = 1;
+              while (count < 100000 && measure(count) < 0.05) count *= 2;
+              double elapsed = measure(count);
+              struct rusage usage{};
+              getrusage(RUSAGE_SELF, &usage);
+              std::cout << std::setprecision(12) << elapsed*1e6/count << " " << usage.ru_maxrss << "\n";
+          }
+          EOF
+          for variant in baseline patched; do
+            cmake -S . -B "exe-$variant" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+              -DOpenCV_DIR="$RUNNER_TEMP/build-$variant"
+            cmake --build "exe-$variant"
+            ldd "exe-$variant/dft_benchmark"
+          done
+      - name: Paired performance measurements
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP/bench"
+          python3 - <<'PY'
+          import csv, os, statistics, subprocess
+          from pathlib import Path
+
+          if hasattr(os, "sched_getaffinity"):
+              cpu = min(os.sched_getaffinity(0))
+              os.sched_setaffinity(0, {cpu})
+              print(f"Benchmark pinned to CPU {cpu}", flush=True)
+          root = Path.cwd()
+          cases = [(kind, n, depth) for kind, sizes in [
+              ("dft", [127, 131, 257, 383, 508, 509, 1009, 1024, 4093, 4096, 8128, 65536]),
+              ("dct", [254, 514, 1018, 1024, 2018, 4096, 8186])
+          ] for n in sizes for depth in [32, 64]]
+          def run(variant, kind, n, depth):
+              exe = root / f"exe-{variant}" / "dft_benchmark"
+              env = dict(os.environ)
+              env["LD_LIBRARY_PATH"] = str(Path(os.environ["RUNNER_TEMP"]) / f"build-{variant}" / "lib")
+              s = subprocess.check_output([str(exe), kind, str(n), str(depth)], env=env, text=True)
+              us, rss = s.strip().split()
+              return float(us), int(rss)
+          median = statistics.median
+          def mad(values):
+              m = median(values)
+              return median(abs(v-m) for v in values)
+          out = Path(os.environ["GITHUB_WORKSPACE"]) / "benchmark-results"
+          out.mkdir(exist_ok=True)
+          columns = ["kind","n","depth","baseline_us","patched_us","speedup","baseline_mad_us","patched_mad_us","baseline_peak_rss_kib","patched_peak_rss_kib"]
+          rows = []
+          with (out / "samples.csv").open("w") as raw:
+              w = csv.writer(raw)
+              w.writerow(["kind","n","depth","pair","variant","us","peak_rss_kib"])
+              for kind, n, depth in cases:
+                  samples = {"baseline": [], "patched": []}
+                  for pair in range(7):
+                      order = ["baseline","patched"] if pair % 2 == 0 else ["patched","baseline"]
+                      for variant in order:
+                          us, rss = run(variant, kind, n, depth)
+                          samples[variant].append((us,rss))
+                          w.writerow([kind,n,depth,pair,variant,us,rss])
+                          raw.flush()
+                  a, b = [[v[0] for v in samples[k]] for k in ["baseline","patched"]]
+                  row = [kind,n,depth,median(a),median(b),median(a)/median(b),mad(a),mad(b),
+                         median([v[1] for v in samples["baseline"]]),median([v[1] for v in samples["patched"]])]
+                  rows.append(row)
+                  print(f"{kind} n={n} FP{depth}: {row[3]:.3f} -> {row[4]:.3f} us, {row[5]:.3f}x; MAD {row[6]:.3f}/{row[7]:.3f} us; RSS {row[8]}/{row[9]} KiB", flush=True)
+          with (out / "summary.csv").open("w") as f:
+              w = csv.writer(f)
+              w.writerow(columns)
+              w.writerows(rows)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+              f.write("## DFT/DCT benchmark: median of 7 alternating process pairs\n\n")
+              f.write("Release, one thread, IPP/OpenCL off; fresh output per call. RSS is whole-process peak.\n\n")
+              f.write("|Transform|N|Depth|Baseline (us)|Patched (us)|Speedup|MAD base/patch (us)|RSS base/patch (KiB)|\n")
+              f.write("|---|---:|---:|---:|---:|---:|---:|---:|\n")
+              for k,n,d,a,b,x,am,bm,ar,br in rows:
+                  f.write(f"|{k}|{n}|{d}|{a:.3f}|{b:.3f}|{x:.3f}x|{am:.3f}/{bm:.3f}|{ar}/{br}|\n")
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: dft-benchmark-results
+          path: benchmark-results/
+      - name: Build downstream test binary
+        run: cmake --build "$RUNNER_TEMP/build-patched" --target opencv_test_imgproc --parallel 2
+      - uses: actions/checkout@v4
+        with:
+          repository: opencv/opencv_extra
+          ref: e2061b67303f35b9a4fd661eee7abab28e4dd514
+          path: opencv_extra
+          sparse-checkout: |
+            testdata/cv/shared
+          persist-credentials: false
+      - name: Execute nonempty downstream regressions
+        shell: bash
+        run: |
+          set -o pipefail
+          export OPENCV_TEST_DATA_PATH="$GITHUB_WORKSPACE/opencv_extra/testdata"
+          "$RUNNER_TEMP/build-patched/bin/opencv_test_imgproc" \
+            --gtest_filter='*PhaseCorrelator*:*MatchTemplate*:*matchTemplate*:*Filter2D*' 2>&1 | tee "$RUNNER_TEMP/regression.log"
+          grep -E '\[  PASSED  \] [1-9][0-9]* tests?\.' "$RUNNER_TEMP/regression.log"
