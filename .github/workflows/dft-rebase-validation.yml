@@ -1,0 +1,35 @@
+name: DFT rebase validation
+
+on:
+  push:
+    branches: [ci/dft-prime-rebase-test]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Configure
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_LIST=core,features,ts -DBUILD_TESTS=ON -DBUILD_PERF_TESTS=ON \
+            -DWITH_IPP=OFF -DWITH_OPENCL=OFF -DBUILD_EXAMPLES=OFF \
+            -DBUILD_opencv_apps=OFF -DBUILD_opencv_python3=OFF -DBUILD_JAVA=OFF
+      - name: Build
+        run: cmake --build build --target opencv_test_core opencv_perf_core --parallel 2
+      - name: DFT and DCT regression tests
+        run: |
+          build/bin/opencv_test_core --gtest_filter='*Core_DFT*:*Core_DCT*:*Core_MulSpectrums*:*Core_DivSpectrums*'
+      - name: Downstream regression tests
+        run: |
+          build/bin/opencv_test_core --gtest_filter='*PhaseCorrelate*:*MatchTemplate*:*Filter2D*'
+      - name: Performance smoke tests
+        run: |
+          build/bin/opencv_perf_core --gtest_filter='Len_MatType_Flags_Col_dft1d.*:Len_MatType_Flag_dct1d.*' --perf_threads=1 --perf_min_samples=1 --perf_force_samples=1
