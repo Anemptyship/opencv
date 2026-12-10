@@ -1,0 +1,183 @@
+name: FP16 area loop validation
+on:
+  push:
+    branches: [ci/fp16-area-loop-validation]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  validation:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Fetch previous PR head
+        run: |
+          git fetch --depth=1 origin 2bff52c08f132653975597c7b27dfbd7b4730009
+          git worktree add --detach "$RUNNER_TEMP/previous" FETCH_HEAD
+          git rev-parse HEAD
+          git -C "$RUNNER_TEMP/previous" rev-parse HEAD
+          lscpu
+      - name: Build both revisions
+        shell: bash
+        run: |
+          set -euo pipefail
+          for variant in previous optimized; do
+            src="$GITHUB_WORKSPACE"
+            if [[ "$variant" == previous ]]; then src="$RUNNER_TEMP/previous"; fi
+            cmake -S "$src" -B "$RUNNER_TEMP/build-$variant" -G Ninja \
+              -DCMAKE_BUILD_TYPE=Release -DBUILD_LIST=core,imgproc,ts \
+              -DBUILD_TESTS=ON -DBUILD_PERF_TESTS=OFF -DWITH_IPP=OFF -DWITH_OPENCL=OFF \
+              -DBUILD_EXAMPLES=OFF -DBUILD_opencv_apps=OFF -DBUILD_opencv_python3=OFF -DBUILD_JAVA=OFF
+            if [[ "$variant" == optimized ]]; then
+              cmake --build "$RUNNER_TEMP/build-$variant" --target opencv_test_imgproc --parallel 2
+            else
+              cmake --build "$RUNNER_TEMP/build-$variant" --target opencv_imgproc --parallel 2
+            fi
+          done
+      - uses: actions/checkout@v4
+        with:
+          repository: opencv/opencv_extra
+          ref: e2061b67303f35b9a4fd661eee7abab28e4dd514
+          path: opencv_extra
+          sparse-checkout: |
+            testdata/cv/shared
+          persist-credentials: false
+      - name: Resize regression tests
+        shell: bash
+        run: |
+          set -o pipefail
+          export OPENCV_TEST_DATA_PATH="$GITHUB_WORKSPACE/opencv_extra/testdata"
+          "$RUNNER_TEMP/build-optimized/bin/opencv_test_imgproc" --gtest_filter='*Resize*:*resize*' --test_threads=4 | tee "$RUNNER_TEMP/resize-tests.log"
+          grep -E '\[  PASSED  \] [1-9][0-9]* tests?\.' "$RUNNER_TEMP/resize-tests.log"
+          grep -E '\[       OK \] Imgproc_ResizeHalf.integerDecimationWideRows' "$RUNNER_TEMP/resize-tests.log"
+      - name: Build comparison harness
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/bench"
+          cd "$RUNNER_TEMP/bench"
+          cat > CMakeLists.txt <<'EOF'
+          cmake_minimum_required(VERSION 3.16)
+          project(fp16_area_bench LANGUAGES CXX)
+          set(CMAKE_CXX_STANDARD 17)
+          find_package(OpenCV REQUIRED COMPONENTS core imgproc CONFIG)
+          add_executable(fp16_area_bench bench.cpp)
+          target_link_libraries(fp16_area_bench PRIVATE ${OpenCV_LIBS})
+          EOF
+          cat > bench.cpp <<'EOF'
+          #include <opencv2/core.hpp>
+          #include <opencv2/imgproc.hpp>
+          #include <chrono>
+          #include <cstdint>
+          #include <iomanip>
+          #include <iostream>
+          #include <string>
+          int main(int argc, char** argv)
+          {
+              if (argc != 5) return 2;
+              const int cn = std::stoi(argv[1]), sx = std::stoi(argv[2]), sy = std::stoi(argv[3]), threads = std::stoi(argv[4]);
+              cv::setNumThreads(threads);
+              cv::Mat storage(1082, 1924, CV_16FC(cn));
+              cv::Mat src = storage(cv::Rect(1, 1, 1920, 1080));
+              cv::Mat values(src.size(), CV_32FC(cn));
+              cv::RNG rng(30216);
+              rng.fill(values, cv::RNG::UNIFORM, -1.f, 1.f);
+              values.convertTo(src, CV_16F);
+              cv::Mat dst;
+              auto call = [&]() { cv::resize(src, dst, cv::Size(), 1./sx, 1./sy, cv::INTER_AREA); };
+              for (int i = 0; i < 4; ++i) call();
+              cv::Mat working, ref32, ref, out;
+              src.convertTo(working, CV_32F);
+              cv::resize(working, ref32, cv::Size(), 1./sx, 1./sy, cv::INTER_AREA);
+              ref32.convertTo(ref, CV_16F);
+              dst.convertTo(out, CV_32F);
+              ref.convertTo(ref32, CV_32F);
+              const double error = cv::norm(out, ref32, cv::NORM_INF);
+              if (error > 0.004 || dst.type() != src.type()) return 3;
+              std::uint64_t hash = 14695981039346656037ULL;
+              for (int y = 0; y < dst.rows; ++y)
+                  for (size_t x = 0; x < dst.cols * dst.elemSize(); ++x)
+                  {
+                      hash ^= dst.ptr(y)[x];
+                      hash *= 1099511628211ULL;
+                  }
+              values.release(); working.release(); ref32.release(); ref.release(); out.release();
+              auto measure = [&](int count) {
+                  auto start = std::chrono::steady_clock::now();
+                  for (int i = 0; i < count; ++i) call();
+                  return std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count();
+              };
+              int count = 1;
+              while (count < 16384 && measure(count) < 0.05) count *= 2;
+              double seconds = measure(count);
+              std::cout << std::setprecision(12) << seconds*1000/count << " " << hash << " " << error << "\n";
+          }
+          EOF
+          for variant in previous optimized; do
+            cmake -S . -B "exe-$variant" -G Ninja -DCMAKE_BUILD_TYPE=Release -DOpenCV_DIR="$RUNNER_TEMP/build-$variant"
+            cmake --build "exe-$variant"
+            ldd "exe-$variant/fp16_area_bench"
+          done
+      - name: Paired benchmarks against previous PR revision
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP/bench"
+          python3 - <<'PY'
+          import csv, os, statistics, subprocess
+          from pathlib import Path
+          root = Path.cwd()
+          cpus = sorted(os.sched_getaffinity(0))
+          os.sched_setaffinity(0, set(cpus[:min(4,len(cpus))]))
+          cases = [(cn,sx,sy,1) for cn in (1,3,4) for sx,sy in ((2,2),(2,3),(3,3),(4,4),(5,3),(10,10),(1,4),(4,1))]
+          cases += [(cn,sx,sy,1) for cn in (2,5,9) for sx,sy in ((2,2),(3,3),(5,3))]
+          if len(cpus) >= 4:
+              cases += [(cn,sx,sy,4) for cn in (1,3,4) for sx,sy in ((3,3),(4,4),(10,10))]
+          def run(variant, case):
+              env = dict(os.environ)
+              env["LD_LIBRARY_PATH"] = str(Path(os.environ["RUNNER_TEMP"]) / ("build-"+variant) / "lib")
+              exe = root / ("exe-"+variant) / "fp16_area_bench"
+              ms, checksum, err = subprocess.check_output([str(exe), *map(str,case)], env=env, text=True).strip().split()
+              return float(ms), checksum, float(err)
+          median = statistics.median
+          def mad(v):
+              return median(abs(x-median(v)) for x in v)
+          out = Path(os.environ["GITHUB_WORKSPACE"]) / "fp16-area-results"
+          out.mkdir(exist_ok=True)
+          rows = []
+          with (out/"samples.csv").open("w") as f:
+              w = csv.writer(f)
+              w.writerow(["channels","sx","sy","threads","pair","variant","ms","checksum","max_abs_error"])
+              for case in cases:
+                  a,b = [],[]
+                  hashes = set()
+                  errors = []
+                  for pair in range(7):
+                      for variant in (("previous","optimized") if pair%2==0 else ("optimized","previous")):
+                          ms,h,e = run(variant,case)
+                          (a if variant=="previous" else b).append(ms)
+                          hashes.add(h)
+                          errors.append(e)
+                          w.writerow([*case,pair,variant,ms,h,e]); f.flush()
+                  if len(hashes)!=1:
+                      raise RuntimeError(f"Output differs between builds for {case}: {hashes}")
+                  row = [*case,median(a),median(b),median(a)/median(b),mad(a),mad(b),max(errors)]
+                  rows.append(row)
+                  print(f"C{case[0]} {case[1]}x{case[2]} T{case[3]}: {row[4]:.6f} -> {row[5]:.6f} ms, {row[6]:.3f}x, MAD {row[7]:.6f}/{row[8]:.6f}, identical output",flush=True)
+          with (out/"summary.csv").open("w") as f:
+              w = csv.writer(f)
+              w.writerow(["channels","sx","sy","threads","previous_ms","optimized_ms","speedup","previous_mad","optimized_mad","max_abs_error"])
+              w.writerows(rows)
+          with open(os.environ["GITHUB_STEP_SUMMARY"],"a") as f:
+              f.write("## FP16 integer AREA: previous PR head vs optimized\n\n")
+              f.write("1920x1080 strided half input, reused output, median of 7 alternating pairs; matched Release builds, IPP/OpenCL off. All output checksums equal.\n\n")
+              f.write("|Channels|Scale X/Y|Threads|Previous ms|Optimized ms|Speedup|MAD prev/opt ms|\n|---:|---:|---:|---:|---:|---:|---:|\n")
+              for c,sx,sy,t,a,b,x,am,bm,e in rows:
+                  f.write(f"|{c}|{sx}/{sy}|{t}|{a:.6f}|{b:.6f}|{x:.3f}x|{am:.6f}/{bm:.6f}|\n")
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: fp16-area-results
+          path: fp16-area-results/
